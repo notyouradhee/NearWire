@@ -1,0 +1,6 @@
+{
+  "type": "SPEC",
+  "title": "Nearwire Specification v2",
+  "scope": "LAN file-transfer tool using Python daemon (FastAPI, WebSockets) and zero-install browser client. Focuses on security, PAKE key exchange (SPAKE2/CPace/X25519+SAS), and strict memory constraints.",
+  "cross_references": []
+}

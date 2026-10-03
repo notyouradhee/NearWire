@@ -1,0 +1,25 @@
+# Requirements
+
+## REQ-working-core
+- source: nearwire_spec.md
+- description: Working core, unencrypted
+- acceptance: phone-to-PC and PC-to-phone transfer works; throughput measured
+- scope: Phase 1
+
+## REQ-crypto-pairing
+- source: nearwire_spec.md
+- description: Crypto and pairing
+- acceptance: Python and JS interoperate; tamper, replay and truncation tests all fail closed
+- scope: Phase 2
+
+## REQ-streaming-hardening
+- source: nearwire_spec.md
+- description: Streaming hardening and backpressure
+- acceptance: 2 GB transfer under 100 MB daemon RSS; hash verified
+- scope: Phase 3
+
+## REQ-extras
+- source: nearwire_spec.md
+- description: Extras
+- acceptance: README contains results table and conclusion; mDNS and --tls added
+- scope: Phase 4

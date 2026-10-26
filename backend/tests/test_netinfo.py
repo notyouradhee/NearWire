@@ -26,3 +26,20 @@ def test_get_lan_ip_mocked():
     mock_sock.__enter__.return_value.getsockname.return_value = ("192.168.1.99", 54321)
     with patch("socket.socket", return_value=mock_sock):
         assert get_lan_ip() == "192.168.1.99"
+
+
+def test_cli_rejects_wildcard_bind():
+    from backend.cli import main
+    rc = main(["--host", "0.0.0.0"])
+    assert rc == 1
+
+
+def test_cli_starts_with_valid_rfc1918(capsys):
+    from backend.cli import main
+    with patch("uvicorn.run") as mock_run:
+        rc = main(["--host", "192.168.1.50", "--port", "8123"])
+        assert rc == 0
+        mock_run.assert_called_once()
+        out = capsys.readouterr().out
+        assert "http://192.168.1.50:8123/" in out
+

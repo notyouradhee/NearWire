@@ -5,6 +5,7 @@
 - description: Working core, unencrypted
 - acceptance: phone-to-PC and PC-to-phone transfer works; throughput measured
 - scope: Phase 1
+- status: Complete (2026-10-26)
 
 ## REQ-crypto-pairing
 - source: nearwire_spec.md

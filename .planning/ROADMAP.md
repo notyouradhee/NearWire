@@ -1,9 +1,15 @@
 # Roadmap
 
+- [x] **Phase 1: Working core, unencrypted** (completed 2026-10-26)
+- [ ] **Phase 2: Crypto and pairing**
+- [ ] **Phase 3: Streaming hardening**
+- [ ] **Phase 4: Extras**
+
 ## Phase 1: Working core, unencrypted
 **Goal:** phone-to-PC and PC-to-phone transfer works; you have a first throughput number (MB/s).
-**Requirements:** [REQ-working-core]
-**Status:** Pending
+**Requirements:** REQ-working-core
+**Status:** Complete (2026-10-26)
+**Plans:** 2/2 plans complete
 
 ## Phase 2: Crypto and pairing
 **Goal:** Python and JS interoperate; tamper, replay and truncation tests all fail closed.

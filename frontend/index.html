@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>NearWire</title>
+    </head>
+    <body>
+        <h1>NearWire</h1>
+        <p>Zero-install browser client for NearWire file transfer.</p>
+        <script>
+            // Tracer logic: just establish connection
+            const wsUrl = `ws://${location.host}/ws/transfer`;
+            const ws = new WebSocket(wsUrl);
+            ws.binaryType = "arraybuffer";
+
+            ws.onopen = () => {
+                console.log("WebSocket connected");
+            };
+
+            ws.onmessage = (event) => {
+                console.log("Received data length:", event.data.byteLength);
+            };
+
+            ws.onclose = () => {
+                console.log("WebSocket closed");
+            };
+        </script>
+    </body>
+</html>

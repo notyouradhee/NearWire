@@ -136,8 +136,22 @@ async def _bench_chunk_size(port: int, upload_dir: str, total_bytes: int, chunk_
                 chunk = payload[offset : offset + chunk_bytes]
                 await ws.send(channel.encrypt_data(1, idx, chunk, is_final=(idx == total_chunks - 1)))
 
+            await ws.send(
+                channel.encrypt_control(
+                    {
+                        "type": "TRANSFER_DONE",
+                        "file_id": 1,
+                        "sha256": expected_sha256,
+                    }
+                )
+            )
+
             hdr, done = channel.decrypt(await ws.recv())
-            if hdr.frame_type != FRAME_CONTROL or done.get("type") != "TRANSFER_DONE":
+            if (
+                hdr.frame_type != FRAME_CONTROL
+                or done.get("type") != "TRANSFER_DONE"
+                or done.get("sha256") != expected_sha256
+            ):
                 raise RuntimeError(f"Unexpected upload TRANSFER_DONE: {done}")
             upload_elapsed = time.perf_counter() - t0
             upload_mbps = (total_bytes / (1024 * 1024)) / upload_elapsed
@@ -160,6 +174,7 @@ async def _bench_chunk_size(port: int, upload_dir: str, total_bytes: int, chunk_
                 raise RuntimeError(f"Unexpected download FILE_MANIFEST: {manifest}")
 
             received_bytes = 0
+            host_sha256 = ""
             while True:
                 hdr, body = channel.decrypt(await ws.recv())
                 if hdr.frame_type == FRAME_DATA:
@@ -167,12 +182,18 @@ async def _bench_chunk_size(port: int, upload_dir: str, total_bytes: int, chunk_
                     received_bytes += len(body)
                 elif hdr.frame_type == FRAME_CONTROL:
                     if body.get("type") == "TRANSFER_DONE":
+                        host_sha256 = body.get("sha256", "")
                         break
                     raise RuntimeError(f"Unexpected download control message: {body}")
 
             download_elapsed = time.perf_counter() - t1
             download_mbps = (received_bytes / (1024 * 1024)) / download_elapsed
-            integrity_ok = (received_bytes == total_bytes) and (hasher.hexdigest() == expected_sha256)
+            local_sha256 = hasher.hexdigest()
+            integrity_ok = (
+                received_bytes == total_bytes
+                and local_sha256 == expected_sha256
+                and host_sha256 == expected_sha256
+            )
             return upload_mbps, download_mbps, integrity_ok
     finally:
         if os.path.exists(saved_path):

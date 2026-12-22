@@ -1,4 +1,5 @@
 import argparse
+from pathlib import Path
 import sys
 import threading
 
@@ -8,6 +9,7 @@ import uvicorn
 from nearwire.core.netinfo import get_lan_ip, is_rfc1918
 from nearwire.core.state import SessionManager, StateTransitionError
 from nearwire.server.app import create_app
+from nearwire.server.security import TransferLimits
 
 
 def print_qr_code(url: str, display_label: str | None = None) -> None:
@@ -75,6 +77,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=8000,
         help="Port to bind the FastAPI server to (default: 8000).",
     )
+    start_parser.add_argument(
+        "--dest",
+        type=str,
+        default=str(Path.cwd() / "nearwire_received"),
+        help="Directory to save received files (default: ./nearwire_received).",
+    )
+    start_parser.add_argument(
+        "--max-file-gb",
+        type=float,
+        default=10.0,
+        help="Maximum allowed single-file upload size in GiB (default: 10).",
+    )
+    start_parser.add_argument(
+        "--mobile-warn-mb",
+        type=int,
+        default=500,
+        help="Mobile browser receive warning threshold in MiB (default: 500).",
+    )
     return parser
 
 
@@ -94,6 +114,24 @@ def main(argv=None) -> int:
             print(f"Error: Refusing to bind to non-RFC1918 address '{host}'.", file=sys.stderr)
             return 1
 
+    dest_dir = Path(args.dest).expanduser().resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    limits = TransferLimits(
+        max_file_size_bytes=int(args.max_file_gb * 1024 * 1024 * 1024),
+        mobile_receive_warn_bytes=int(args.mobile_warn_mb * 1024 * 1024),
+    )
+    allowed_hosts = {
+        host,
+        f"{host}:{args.port}",
+        "127.0.0.1",
+        f"127.0.0.1:{args.port}",
+        "localhost",
+        f"localhost:{args.port}",
+        "[::1]",
+        f"[::1]:{args.port}",
+    }
+
     def _on_sas_ready(session_id: str, sas_code: str, device_name: str) -> None:
         t = threading.Thread(
             target=prompt_sas_approval,
@@ -106,8 +144,14 @@ def main(argv=None) -> int:
     session, _ = manager.create_session()
     base_url = f"http://{host}:{args.port}"
     pairing_url = manager.build_pairing_url(base_url, session.session_id)
-    app = create_app(session_manager=manager)
+    app = create_app(
+        session_manager=manager,
+        upload_dir=str(dest_dir),
+        limits=limits,
+        allowed_hosts=allowed_hosts,
+    )
 
+    print(f"Saving received files to: {dest_dir}")
     # Keep the pairing secret out of plain terminal scrollback logs; encode it only in the QR.
     print_qr_code(pairing_url, display_label=f"{base_url}/ (pairing secret encoded in QR)")
     uvicorn.run(app, host=host, port=args.port)

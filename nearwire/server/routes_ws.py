@@ -1,8 +1,7 @@
-"""Encrypted WebSocket handshake, SAS approval gate, and chunked transfer handler."""
+"""Encrypted WebSocket handshake, SAS approval gate, and hardened streaming handler."""
 
 import asyncio
 import json
-import math
 import os
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -10,26 +9,19 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from nearwire.core.crypto import CryptoError, b64url_decode, b64url_encode
 from nearwire.core.framing import FRAME_CONTROL
 from nearwire.core.state import SessionManager, StateTransitionError
+from nearwire.core.transfer import (
+    StreamingFileReader,
+    StreamingFileWriter,
+    TransferError,
+    sanitize_filename,
+)
+from nearwire.server.security import HandshakeRateLimiter, TransferLimits
 
 router = APIRouter()
 
 _DEFAULT_CHUNK_SIZE = 65536
 _MIN_CHUNK_SIZE = 1024
 _MAX_CHUNK_SIZE = 4 * 1024 * 1024
-
-
-def sanitize_filename(filename: str) -> str:
-    """Reject empty names, path traversal tokens, separators, and control characters."""
-    if not isinstance(filename, str) or not filename:
-        raise ValueError("Invalid filename")
-    if ".." in filename or "/" in filename or "\\" in filename:
-        raise ValueError("Invalid filename")
-    if any(ord(c) < 32 for c in filename):
-        raise ValueError("Invalid filename")
-    base = os.path.basename(filename)
-    if not base or base in (".", ".."):
-        raise ValueError("Invalid filename")
-    return base
 
 
 def _get_upload_dir(websocket: WebSocket) -> str:
@@ -75,21 +67,9 @@ async def _close_fail_closed(websocket: WebSocket, manager: SessionManager, sess
         pass
 
 
-def _cleanup_partial_uploads(active_uploads: dict[int, dict]) -> None:
-    for entry in active_uploads.values():
-        handle = entry.get("handle")
-        if handle is not None and not handle.closed:
-            try:
-                handle.close()
-            except OSError:
-                pass
-        if not entry.get("final_received", False):
-            path = entry.get("path")
-            if path and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+def _abort_active_uploads(active_uploads: dict[int, StreamingFileWriter]) -> None:
+    for writer in active_uploads.values():
+        writer.abort()
     active_uploads.clear()
 
 
@@ -97,12 +77,20 @@ def _cleanup_partial_uploads(active_uploads: dict[int, dict]) -> None:
 async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
     await websocket.accept()
     manager: SessionManager = websocket.app.state.session_manager
+    limits: TransferLimits = getattr(websocket.app.state, "limits", TransferLimits())
+    rate_limiter: HandshakeRateLimiter = getattr(websocket.app.state, "rate_limiter", HandshakeRateLimiter())
     handshake_timeout: float = getattr(websocket.app.state, "handshake_timeout", 5.0)
     sas_timeout: float = getattr(websocket.app.state, "sas_timeout", 120.0)
+    client_ip = websocket.client.host if websocket.client is not None else "unknown"
+
+    if rate_limiter.is_blocked(client_ip):
+        await _send_error_and_close(websocket, "RATE_LIMITED", "Too many failed handshakes; try again later")
+        return
 
     session = manager.get_session(session_id)
     secrets = manager.get_secrets(session_id)
     if session is None or secrets is None or manager.is_expired(session_id) or session.status != "PAIRING":
+        rate_limiter.record_failure(client_ip)
         await _send_error_and_close(websocket, "INVALID_SESSION", "Invalid or expired session")
         return
 
@@ -124,16 +112,19 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
         device_name = str(data.get("device_name", "Unknown device"))[:128]
         manager.complete_client_hello(session_id, client_pub, proof, device_name)
     except (asyncio.TimeoutError, json.JSONDecodeError, ValueError, TypeError, CryptoError) as exc:
+        rate_limiter.record_failure(client_ip)
         _fail_session(manager, session_id)
         await _send_error_and_close(websocket, "HANDSHAKE_FAILED", str(exc) or "Handshake failed")
         return
 
+    rate_limiter.record_success(client_ip)
     await websocket.send_text(
         json.dumps(
             {
                 "type": "SERVER_HELLO",
                 "host_public_key": b64url_encode(secrets.host_pub),
                 "protocol_version": 1,
+                "mobile_receive_warn_bytes": limits.mobile_receive_warn_bytes,
             }
         )
     )
@@ -189,7 +180,8 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
         await _close_fail_closed(websocket, manager, session_id)
         return
 
-    active_uploads: dict[int, dict] = {}
+    active_uploads: dict[int, StreamingFileWriter] = {}
+    session_declared_bytes = 0
     upload_dir = _get_upload_dir(websocket)
     try:
         while True:
@@ -214,9 +206,20 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
             if header.frame_type == FRAME_CONTROL:
                 msg_type = payload.get("type")
                 if msg_type == "FILE_MANIFEST":
+                    encoded_len = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+                    if encoded_len > limits.max_manifest_bytes:
+                        await _send_encrypted_error(
+                            websocket, channel, "LIMIT_EXCEEDED", "Manifest exceeds maximum size"
+                        )
+                        continue
                     files = payload.get("files")
                     if not isinstance(files, list) or not files:
                         await _send_encrypted_error(websocket, channel, "BAD_MANIFEST", "Empty or invalid manifest")
+                        continue
+                    if len(files) > limits.max_files_per_manifest:
+                        await _send_encrypted_error(
+                            websocket, channel, "LIMIT_EXCEEDED", "Too many files in manifest"
+                        )
                         continue
                     os.makedirs(upload_dir, exist_ok=True)
                     for item in files:
@@ -239,23 +242,37 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
                         if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
                             await _send_encrypted_error(websocket, channel, "BAD_MANIFEST", "Invalid size_bytes")
                             continue
+                        if size_bytes > limits.max_file_size_bytes:
+                            await _send_encrypted_error(
+                                websocket, channel, "LIMIT_EXCEEDED", "File exceeds maximum allowed size"
+                            )
+                            continue
+                        if session_declared_bytes + size_bytes > limits.max_total_session_bytes:
+                            await _send_encrypted_error(
+                                websocket, channel, "LIMIT_EXCEEDED", "Session transfer limit exceeded"
+                            )
+                            continue
                         total_chunks = item.get("total_chunks", 0)
                         if size_bytes == 0:
                             total_chunks = 1
-                        if isinstance(total_chunks, bool) or not isinstance(total_chunks, int) or total_chunks < 1:
-                            await _send_encrypted_error(websocket, channel, "BAD_MANIFEST", "Invalid total_chunks")
+                        expected_sha256 = item.get("sha256", "")
+                        try:
+                            writer = StreamingFileWriter(
+                                dest_dir=upload_dir,
+                                file_id=file_id,
+                                filename=fname,
+                                declared_size=size_bytes,
+                                total_chunks=total_chunks,
+                                expected_sha256=expected_sha256 if isinstance(expected_sha256, str) else "",
+                                max_file_size=limits.max_file_size_bytes,
+                            )
+                        except (TransferError, ValueError) as exc:
+                            code = exc.code if isinstance(exc, TransferError) else "BAD_MANIFEST"
+                            await _send_encrypted_error(websocket, channel, code, str(exc))
                             continue
 
-                        filepath = os.path.join(upload_dir, fname)
-                        handle = open(filepath, "wb")
-                        active_uploads[file_id] = {
-                            "path": filepath,
-                            "handle": handle,
-                            "expected_chunk": 0,
-                            "total_chunks": total_chunks,
-                            "final_received": False,
-                            "size_bytes": size_bytes,
-                        }
+                        active_uploads[file_id] = writer
+                        session_declared_bytes += size_bytes
                         if session.status == "AUTHENTICATED":
                             manager.transition(session_id, "TRANSFERRING")
                         accept_frame = channel.encrypt_control({"type": "FILE_ACCEPT", "file_id": file_id})
@@ -263,18 +280,44 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
 
                 elif msg_type == "TRANSFER_DONE":
                     file_id = payload.get("file_id")
-                    entry = active_uploads.get(file_id)
-                    if entry is not None and not entry.get("final_received", False):
-                        # Client claims done before sending FLAG_FINAL / expected chunks
+                    writer = active_uploads.get(file_id)
+                    if writer is None:
+                        await _send_encrypted_error(websocket, channel, "BAD_REQUEST", "Unknown active transfer")
+                        continue
+                    reported_sha = payload.get("sha256", "")
+                    try:
+                        final_path, actual_sha = writer.finalize(
+                            reported_sha256=reported_sha if isinstance(reported_sha, str) else "",
+                            require_sha256=True,
+                        )
+                    except TransferError as exc:
+                        active_uploads.pop(file_id, None)
+                        await _send_encrypted_error(websocket, channel, exc.code, exc.message)
                         await _close_fail_closed(websocket, manager, session_id)
                         return
+
+                    active_uploads.pop(file_id, None)
+                    await websocket.send_bytes(
+                        channel.encrypt_control(
+                            {
+                                "type": "TRANSFER_DONE",
+                                "file_id": file_id,
+                                "saved_name": final_path.name,
+                                "sha256": actual_sha,
+                            }
+                        )
+                    )
+                    if session.status == "TRANSFERRING" and not active_uploads:
+                        manager.transition(session_id, "AUTHENTICATED")
 
                 elif msg_type == "LIST_FILES":
                     os.makedirs(upload_dir, exist_ok=True)
                     names = sorted(
                         name
                         for name in os.listdir(upload_dir)
-                        if os.path.isfile(os.path.join(upload_dir, name))
+                        if not name.startswith(".")
+                        and not name.lower().endswith(".part")
+                        and os.path.isfile(os.path.join(upload_dir, name))
                     )
                     await websocket.send_bytes(channel.encrypt_control({"type": "FILE_LIST", "files": names}))
 
@@ -302,8 +345,7 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
                         await _send_encrypted_error(websocket, channel, "NOT_FOUND", "File not found")
                         continue
 
-                    size_bytes = os.path.getsize(filepath)
-                    total_chunks = max(1, math.ceil(size_bytes / chunk_size))
+                    reader = StreamingFileReader(filepath, chunk_size=chunk_size)
                     if session.status == "AUTHENTICATED":
                         manager.transition(session_id, "TRANSFERRING")
 
@@ -313,27 +355,27 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
                             {
                                 "file_id": file_id,
                                 "name": fname,
-                                "size_bytes": size_bytes,
+                                "size_bytes": reader.size_bytes,
                                 "mime_type": "application/octet-stream",
                                 "chunk_size": chunk_size,
-                                "total_chunks": total_chunks,
+                                "total_chunks": reader.total_chunks,
                             }
                         ],
                     }
                     await websocket.send_bytes(channel.encrypt_control(manifest))
 
-                    if size_bytes == 0:
-                        await websocket.send_bytes(channel.encrypt_data(file_id, 0, b"", is_final=True))
-                    else:
-                        with open(filepath, "rb") as f:
-                            for idx in range(total_chunks):
-                                chunk = f.read(chunk_size)
-                                is_final = idx == total_chunks - 1
-                                await websocket.send_bytes(
-                                    channel.encrypt_data(file_id, idx, chunk, is_final=is_final)
-                                )
+                    for idx, chunk, is_final in reader.iter_chunks():
+                        await websocket.send_bytes(channel.encrypt_data(file_id, idx, chunk, is_final=is_final))
 
-                    await websocket.send_bytes(channel.encrypt_control({"type": "TRANSFER_DONE", "file_id": file_id}))
+                    await websocket.send_bytes(
+                        channel.encrypt_control(
+                            {
+                                "type": "TRANSFER_DONE",
+                                "file_id": file_id,
+                                "sha256": reader.hexdigest(),
+                            }
+                        )
+                    )
                     if session.status == "TRANSFERRING" and not active_uploads:
                         manager.transition(session_id, "AUTHENTICATED")
 
@@ -342,32 +384,19 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
 
             else:
                 # FRAME_DATA
-                entry = active_uploads.get(header.file_id)
-                if entry is None or header.chunk_index != entry["expected_chunk"]:
+                writer = active_uploads.get(header.file_id)
+                if writer is None:
                     await _close_fail_closed(websocket, manager, session_id)
                     return
-
-                entry["handle"].write(payload)
-                entry["expected_chunk"] += 1
-
-                if header.is_final:
-                    if entry["expected_chunk"] != entry["total_chunks"]:
-                        await _close_fail_closed(websocket, manager, session_id)
-                        return
-                    entry["handle"].close()
-                    entry["final_received"] = True
-                    del active_uploads[header.file_id]
-                    await websocket.send_bytes(
-                        channel.encrypt_control({"type": "TRANSFER_DONE", "file_id": header.file_id})
-                    )
-                    if session.status == "TRANSFERRING" and not active_uploads:
-                        manager.transition(session_id, "AUTHENTICATED")
-                elif entry["expected_chunk"] >= entry["total_chunks"]:
-                    # Reached expected chunk count without FLAG_FINAL
+                try:
+                    writer.write_chunk(header.chunk_index, payload, header.is_final)
+                except TransferError as exc:
+                    active_uploads.pop(header.file_id, None)
+                    await _send_encrypted_error(websocket, channel, exc.code, exc.message)
                     await _close_fail_closed(websocket, manager, session_id)
                     return
 
     except WebSocketDisconnect:
         pass
     finally:
-        _cleanup_partial_uploads(active_uploads)
+        _abort_active_uploads(active_uploads)

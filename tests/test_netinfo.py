@@ -37,7 +37,8 @@ def test_cli_rejects_wildcard_bind():
     assert rc == 1
 
 
-def test_cli_starts_with_valid_rfc1918_and_pairing_fragment(capsys):
+def test_cli_starts_with_valid_rfc1918_and_pairing_fragment(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     with patch("uvicorn.run") as mock_run, patch("nearwire.cli.print_qr_code") as mock_qr:
         rc = main(["start", "--host", "192.168.1.50", "--port", "8123"])
         assert rc == 0
@@ -52,6 +53,36 @@ def test_cli_starts_with_valid_rfc1918_and_pairing_fragment(capsys):
         mgr = started_app.state.session_manager
         sid = qr_url.split("#sid=")[1].split("&")[0]
         assert mgr.get_session(sid).status == "PAIRING"
+        # Default --dest is ./nearwire_received (D-03-01)
+        expected_dest = (tmp_path / "nearwire_received").resolve()
+        assert started_app.state.upload_dir == str(expected_dest)
+        assert expected_dest.is_dir()
+        assert "192.168.1.50:8123" in started_app.state.allowed_hosts
+
+    # Custom --dest and limit flags
+    custom_dest = tmp_path / "custom_drops"
+    with patch("uvicorn.run") as mock_run, patch("nearwire.cli.print_qr_code"):
+        rc = main(
+            [
+                "start",
+                "--host",
+                "192.168.1.50",
+                "--port",
+                "8124",
+                "--dest",
+                str(custom_dest),
+                "--max-file-gb",
+                "2",
+                "--mobile-warn-mb",
+                "250",
+            ]
+        )
+        assert rc == 0
+        started_app = mock_run.call_args.args[0]
+        assert started_app.state.upload_dir == str(custom_dest.resolve())
+        assert custom_dest.is_dir()
+        assert started_app.state.limits.max_file_size_bytes == 2 * 1024 * 1024 * 1024
+        assert started_app.state.limits.mobile_receive_warn_bytes == 250 * 1024 * 1024
 
 
 def test_prompt_sas_approval_decisions():

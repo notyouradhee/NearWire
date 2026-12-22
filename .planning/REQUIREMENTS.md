@@ -12,6 +12,7 @@
 - description: Crypto and pairing
 - acceptance: Python and JS interoperate; tamper, replay and truncation tests all fail closed
 - scope: Phase 2
+- status: Complete (2026-12-23)
 
 ## REQ-streaming-hardening
 - source: nearwire_spec.md

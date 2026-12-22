@@ -1,7 +1,9 @@
 from unittest.mock import MagicMock, patch
 
-from nearwire.cli import main
+from nearwire.cli import main, prompt_sas_approval
+from nearwire.core.crypto import compute_handshake_proof, generate_x25519_keypair
 from nearwire.core.netinfo import get_lan_ip, is_rfc1918
+from nearwire.core.state import SessionManager
 
 
 def test_is_rfc1918():
@@ -35,10 +37,47 @@ def test_cli_rejects_wildcard_bind():
     assert rc == 1
 
 
-def test_cli_starts_with_valid_rfc1918(capsys):
-    with patch("uvicorn.run") as mock_run:
+def test_cli_starts_with_valid_rfc1918_and_pairing_fragment(capsys):
+    with patch("uvicorn.run") as mock_run, patch("nearwire.cli.print_qr_code") as mock_qr:
         rc = main(["start", "--host", "192.168.1.50", "--port", "8123"])
         assert rc == 0
         mock_run.assert_called_once()
-        out = capsys.readouterr().out
-        assert "http://192.168.1.50:8123/" in out
+        mock_qr.assert_called_once()
+
+        qr_url = mock_qr.call_args.args[0]
+        assert qr_url.startswith("http://192.168.1.50:8123/#sid=")
+        assert "&s=" in qr_url and "&k=" in qr_url
+
+        started_app = mock_run.call_args.args[0]
+        mgr = started_app.state.session_manager
+        sid = qr_url.split("#sid=")[1].split("&")[0]
+        assert mgr.get_session(sid).status == "PAIRING"
+
+
+def test_prompt_sas_approval_decisions():
+    def _setup():
+        mgr = SessionManager()
+        session, secrets = mgr.create_session()
+        _, cpub = generate_x25519_keypair()
+        sas = mgr.complete_client_hello(
+            session.session_id,
+            cpub,
+            compute_handshake_proof(secrets.pairing_secret, cpub),
+            "Pixel",
+        )
+        return mgr, session.session_id, sas
+
+    mgr1, sid1, sas1 = _setup()
+    prompt_sas_approval(mgr1, sid1, sas1, "Pixel", input_fn=lambda _: "y")
+    assert mgr1.get_session(sid1).status == "AUTHENTICATED"
+
+    mgr2, sid2, sas2 = _setup()
+    prompt_sas_approval(mgr2, sid2, sas2, "Pixel", input_fn=lambda _: "n")
+    assert mgr2.get_session(sid2).status == "FAILED"
+
+    def _raise_eof(_):
+        raise EOFError
+
+    mgr3, sid3, sas3 = _setup()
+    prompt_sas_approval(mgr3, sid3, sas3, "Pixel", input_fn=_raise_eof)
+    assert mgr3.get_session(sid3).status == "FAILED"

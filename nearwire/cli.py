@@ -1,18 +1,55 @@
 import argparse
 import sys
+import threading
 
 import segno
 import uvicorn
 
 from nearwire.core.netinfo import get_lan_ip, is_rfc1918
-from nearwire.server.app import app
+from nearwire.core.state import SessionManager, StateTransitionError
+from nearwire.server.app import create_app
 
 
-def print_qr_code(url: str) -> None:
+def print_qr_code(url: str, display_label: str | None = None) -> None:
     qr = segno.make(url)
-    print(f"\nScan this QR code with your phone to connect to NearWire:\n  {url}\n")
+    label = display_label if display_label is not None else url
+    print(f"\nScan this QR code with your phone to pair with NearWire:\n  {label}\n")
     qr.terminal(compact=True)
     print()
+
+
+def prompt_sas_approval(
+    manager: SessionManager,
+    session_id: str,
+    sas_code: str,
+    device_name: str,
+    input_fn=input,
+) -> None:
+    """Display the locally derived 6-digit SAS code and prompt the host user to approve."""
+    formatted = f"{sas_code[:3]} {sas_code[3:]}"
+    print("\n" + "=" * 44)
+    print(f"  Pairing request from: {device_name}")
+    print(f"  Verification code (SAS):  {formatted}")
+    print("  Confirm this matches the phone screen.")
+    print("=" * 44)
+    try:
+        answer = input_fn("Approve this device? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = "n"
+
+    session = manager.get_session(session_id)
+    if session is None or session.status != "AWAITING_SAS":
+        return
+
+    try:
+        if answer in ("y", "yes"):
+            manager.approve_session(session_id)
+            print("Pairing approved. Encrypted channel active.\n")
+        else:
+            manager.reject_session(session_id)
+            print("Pairing rejected.\n")
+    except StateTransitionError:
+        pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,8 +94,22 @@ def main(argv=None) -> int:
             print(f"Error: Refusing to bind to non-RFC1918 address '{host}'.", file=sys.stderr)
             return 1
 
-    url = f"http://{host}:{args.port}/"
-    print_qr_code(url)
+    def _on_sas_ready(session_id: str, sas_code: str, device_name: str) -> None:
+        t = threading.Thread(
+            target=prompt_sas_approval,
+            args=(manager, session_id, sas_code, device_name),
+            daemon=True,
+        )
+        t.start()
+
+    manager = SessionManager(on_sas_ready=_on_sas_ready)
+    session, _ = manager.create_session()
+    base_url = f"http://{host}:{args.port}"
+    pairing_url = manager.build_pairing_url(base_url, session.session_id)
+    app = create_app(session_manager=manager)
+
+    # Keep the pairing secret out of plain terminal scrollback logs; encode it only in the QR.
+    print_qr_code(pairing_url, display_label=f"{base_url}/ (pairing secret encoded in QR)")
     uvicorn.run(app, host=host, port=args.port)
     return 0
 

@@ -35,3 +35,6 @@ nearwire = ["client_web/*", "client_web/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: long-running systems tests (e.g., 2 GiB flat-memory RSS proof)",
+]

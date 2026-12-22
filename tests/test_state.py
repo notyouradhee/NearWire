@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 
 from nearwire.core.crypto import (
@@ -119,3 +122,32 @@ def test_reject_session_and_pairing_url_fragment():
     assert mgr.get_session(session.session_id).status == "FAILED"
     assert secrets.approved is False
     assert secrets.approval_event.is_set() is True
+
+
+@pytest.mark.asyncio
+async def test_wait_for_approval_cross_thread_and_timeout():
+    mgr = SessionManager()
+    session, secrets = mgr.create_session()
+    _, client_pub = generate_x25519_keypair()
+    proof = compute_handshake_proof(secrets.pairing_secret, client_pub)
+    mgr.complete_client_hello(session.session_id, client_pub, proof, "Phone")
+
+    def approve_later():
+        time.sleep(0.05)
+        mgr.approve_session(session.session_id)
+
+    t = threading.Thread(target=approve_later, daemon=True)
+    t.start()
+    approved = await mgr.wait_for_approval(session.session_id, timeout=2.0)
+    t.join(timeout=1.0)
+    assert approved is True
+    assert mgr.get_session(session.session_id).status == "AUTHENTICATED"
+
+    # Timeout path fails closed
+    s2, sec2 = mgr.create_session()
+    _, cpub2 = generate_x25519_keypair()
+    mgr.complete_client_hello(s2.session_id, cpub2, compute_handshake_proof(sec2.pairing_secret, cpub2), "Slow")
+    timed_out = await mgr.wait_for_approval(s2.session_id, timeout=0.05)
+    assert timed_out is False
+    assert mgr.get_session(s2.session_id).status == "FAILED"
+    assert sec2.approved is False

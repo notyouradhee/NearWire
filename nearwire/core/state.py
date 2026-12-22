@@ -87,6 +87,7 @@ class SessionSecrets:
         "sas_code",
         "channel",
         "approval_event",
+        "event_loop",
         "approved",
     )
 
@@ -104,6 +105,7 @@ class SessionSecrets:
         self.sas_code: Optional[str] = None
         self.channel: Optional[SessionChannel] = None
         self.approval_event: asyncio.Event = asyncio.Event()
+        self.event_loop: Optional[asyncio.AbstractEventLoop] = None
         self.approved: Optional[bool] = None
 
     def __repr__(self) -> str:
@@ -230,6 +232,40 @@ class SessionManager:
 
         return sas_code
 
+    @staticmethod
+    def _signal_approval_event(secrets: SessionSecrets) -> None:
+        loop = secrets.event_loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(secrets.approval_event.set)
+        else:
+            secrets.approval_event.set()
+
+    async def wait_for_approval(self, session_id: str, timeout: float = 120.0) -> bool:
+        """Await host SAS approval or rejection safely across threads."""
+        record = self._require_record(session_id)
+        secrets = record.secrets
+        if secrets.approved is not None:
+            return bool(secrets.approved)
+
+        loop = asyncio.get_running_loop()
+        if secrets.event_loop is not loop:
+            secrets.event_loop = loop
+            secrets.approval_event = asyncio.Event()
+
+        # Re-check after binding the loop/event to avoid missing a concurrent decision.
+        if secrets.approved is not None:
+            return bool(secrets.approved)
+
+        try:
+            await asyncio.wait_for(secrets.approval_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            if record.session.status == "AWAITING_SAS":
+                self.transition(session_id, "FAILED")
+            if secrets.approved is None:
+                secrets.approved = False
+            return False
+        return bool(secrets.approved)
+
     def approve_session(self, session_id: str) -> TransferSession:
         record = self._require_record(session_id)
         if record.session.status != "AWAITING_SAS":
@@ -238,7 +274,7 @@ class SessionManager:
             )
         record.secrets.approved = True
         self.transition(session_id, "AUTHENTICATED")
-        record.secrets.approval_event.set()
+        self._signal_approval_event(record.secrets)
         return record.session
 
     def reject_session(self, session_id: str) -> TransferSession:
@@ -249,7 +285,7 @@ class SessionManager:
             )
         record.secrets.approved = False
         self.transition(session_id, "FAILED")
-        record.secrets.approval_event.set()
+        self._signal_approval_event(record.secrets)
         return record.session
 
     def build_pairing_url(self, base_url: str, session_id: str) -> str:

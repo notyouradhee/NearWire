@@ -1,28 +1,39 @@
+import json
+import os
+import tempfile
+from pathlib import Path
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-import os
-import json
-import tempfile
+
+from nearwire import __version__
 
 app = FastAPI()
 
-frontend_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
-index_path = os.path.join(frontend_dir, "index.html")
+CLIENT_WEB_DIR = Path(__file__).resolve().parent.parent / "client_web"
+INDEX_PATH = CLIENT_WEB_DIR / "index.html"
 UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "nearwire_uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 def sanitize_filename(filename: str) -> str:
     # Basic path traversal mitigation (T-01-01)
+    if not filename or ".." in filename or "/" in filename or "\\" in filename:
+        raise ValueError("Invalid filename")
     base = os.path.basename(filename)
-    if not base or base in (".", "..") or "/" in base or "\\" in base:
+    if not base or base in (".", ".."):
         raise ValueError("Invalid filename")
     return base
 
 
+@app.get("/api/v1/health")
+async def health():
+    return {"status": "ok", "version": __version__}
+
+
 @app.get("/")
 async def get():
-    with open(index_path, "r", encoding="utf-8") as f:
+    with open(INDEX_PATH, "r", encoding="utf-8") as f:
         html_content = f.read()
     return HTMLResponse(content=html_content)
 
@@ -46,6 +57,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     except ValueError as e:
                         await websocket.send_text(json.dumps({"status": "error", "message": str(e)}))
                         continue
+                    os.makedirs(UPLOAD_DIR, exist_ok=True)
                     filepath = os.path.join(UPLOAD_DIR, fname)
                     if current_upload_handle:
                         current_upload_handle.close()

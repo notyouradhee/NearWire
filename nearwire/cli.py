@@ -1,9 +1,11 @@
 import argparse
 import sys
+
 import segno
 import uvicorn
-from backend.core.netinfo import get_lan_ip, is_rfc1918
-from backend.main import app
+
+from nearwire.core.netinfo import get_lan_ip, is_rfc1918
+from nearwire.server.app import app
 
 
 def print_qr_code(url: str) -> None:
@@ -18,13 +20,19 @@ def build_parser() -> argparse.ArgumentParser:
         prog="nearwire",
         description="NearWire: Zero-install local network file transfer daemon",
     )
-    parser.add_argument(
+    subparsers = parser.add_subparsers(dest="command")
+
+    start_parser = subparsers.add_parser(
+        "start",
+        help="Start the NearWire daemon on a private LAN interface",
+    )
+    start_parser.add_argument(
         "--host",
         type=str,
         default=None,
         help="RFC 1918 private IPv4 address (or 127.0.0.1) to bind to. Auto-detected if omitted.",
     )
-    parser.add_argument(
+    start_parser.add_argument(
         "--port",
         type=int,
         default=8000,
@@ -36,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command is None:
+        parser.print_help()
+        return 0
 
     host = args.host
     if host is None:

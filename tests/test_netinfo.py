@@ -1,5 +1,7 @@
-from unittest.mock import patch, MagicMock
-from backend.core.netinfo import is_rfc1918, get_lan_ip
+from unittest.mock import MagicMock, patch
+
+from nearwire.cli import main
+from nearwire.core.netinfo import get_lan_ip, is_rfc1918
 
 
 def test_is_rfc1918():
@@ -29,17 +31,14 @@ def test_get_lan_ip_mocked():
 
 
 def test_cli_rejects_wildcard_bind():
-    from backend.cli import main
-    rc = main(["--host", "0.0.0.0"])
+    rc = main(["start", "--host", "0.0.0.0"])
     assert rc == 1
 
 
 def test_cli_starts_with_valid_rfc1918(capsys):
-    from backend.cli import main
     with patch("uvicorn.run") as mock_run:
-        rc = main(["--host", "192.168.1.50", "--port", "8123"])
+        rc = main(["start", "--host", "192.168.1.50", "--port", "8123"])
         assert rc == 0
         mock_run.assert_called_once()
         out = capsys.readouterr().out
         assert "http://192.168.1.50:8123/" in out
-

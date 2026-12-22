@@ -1,11 +1,19 @@
-import os
-import json
 import hashlib
-import pytest
-from fastapi.testclient import TestClient
-from backend.main import app, UPLOAD_DIR
+import json
+import os
 
-client = TestClient(app)
+from fastapi.testclient import TestClient
+
+from nearwire import __version__
+from nearwire.server import app as app_module
+
+client = TestClient(app_module.app)
+
+
+def test_health_endpoint():
+    response = client.get("/api/v1/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "version": __version__}
 
 
 def test_read_main():
@@ -21,7 +29,18 @@ def test_websocket_tracer():
         assert data == b"Ack: tracer payload"
 
 
-def test_file_upload():
+def test_upload_rejects_path_traversal(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "UPLOAD_DIR", str(tmp_path))
+    with client.websocket_connect("/ws/transfer") as websocket:
+        websocket.send_text(json.dumps({"action": "upload_start", "filename": "../evil.txt", "size": 5}))
+        resp = json.loads(websocket.receive_text())
+        assert resp["status"] == "error"
+        assert "message" in resp
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_file_upload(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "UPLOAD_DIR", str(tmp_path))
     filename = "test_upload.bin"
     payload = os.urandom(200_000)  # ~200 KB across multiple 64KB chunks
     expected_hash = hashlib.sha256(payload).hexdigest()
@@ -39,21 +58,17 @@ def test_file_upload():
         resp_end = json.loads(websocket.receive_text())
         assert resp_end["status"] == "upload_complete"
 
-    saved_path = os.path.join(UPLOAD_DIR, filename)
-    assert os.path.exists(saved_path)
-    with open(saved_path, "rb") as f:
-        saved_data = f.read()
-    assert hashlib.sha256(saved_data).hexdigest() == expected_hash
+    saved_path = tmp_path / filename
+    assert saved_path.exists()
+    assert hashlib.sha256(saved_path.read_bytes()).hexdigest() == expected_hash
 
 
-def test_file_download():
+def test_file_download(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "UPLOAD_DIR", str(tmp_path))
     filename = "test_download.bin"
     payload = os.urandom(150_000)
     expected_hash = hashlib.sha256(payload).hexdigest()
-    saved_path = os.path.join(UPLOAD_DIR, filename)
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    with open(saved_path, "wb") as f:
-        f.write(payload)
+    (tmp_path / filename).write_bytes(payload)
 
     received = bytearray()
     with client.websocket_connect("/ws/transfer") as websocket:

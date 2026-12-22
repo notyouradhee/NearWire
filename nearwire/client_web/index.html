@@ -1,129 +1,56 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>NearWire</title>
-    <style>
-        body { font-family: system-ui, sans-serif; max-width: 600px; margin: 2rem auto; padding: 0 1rem; }
-        .card { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
-        button { padding: 0.5rem 1rem; cursor: pointer; }
-        #status { margin-top: 1rem; font-family: monospace; white-space: pre-wrap; }
-    </style>
+    <link rel="stylesheet" href="/css/style.css">
 </head>
 <body>
-    <h1>NearWire</h1>
-    <p>Zero-install browser client for NearWire file transfer (Phase 1: Unencrypted Core).</p>
+    <header>
+        <h1>NearWire</h1>
+        <span id="statusBadge" class="badge">Initializing</span>
+    </header>
+    <p class="subtitle">Zero-install, end-to-end encrypted LAN file transfer (X25519 + AES-GCM-256).</p>
 
-    <div class="card">
-        <h3>Upload File (Phone to PC)</h3>
-        <input type="file" id="fileInput" />
-        <button id="uploadBtn">Upload</button>
-    </div>
+    <section id="pairingCard" class="card">
+        <h2>Pairing</h2>
+        <p id="pairingMessage" class="subtitle">Reading pairing credentials from QR code...</p>
+        <div id="sasBox" class="sas-box hidden">
+            <div class="subtitle">Verification code (computed locally)</div>
+            <div id="sasCode" class="sas-code">--- ---</div>
+        </div>
+    </section>
 
-    <div class="card">
-        <h3>Download File (PC to Phone)</h3>
-        <input type="text" id="downloadFilename" placeholder="Filename on server" />
-        <button id="downloadBtn">Download</button>
-    </div>
+    <section id="transferSection" class="hidden">
+        <div class="card">
+            <h2>Send File to Desktop</h2>
+            <div class="row">
+                <input type="file" id="fileInput">
+                <button id="uploadBtn">Send Encrypted</button>
+            </div>
+            <div id="uploadProgress" class="progress-wrap hidden">
+                <div id="uploadProgressBar" class="progress-bar"></div>
+            </div>
+        </div>
 
-    <div id="status">Connecting...</div>
+        <div class="card">
+            <h2>Download File from Desktop</h2>
+            <div class="row">
+                <select id="fileSelect">
+                    <option value="">No files on host yet</option>
+                </select>
+                <button id="refreshBtn" class="secondary">Refresh</button>
+                <button id="downloadBtn" disabled>Download</button>
+            </div>
+        </div>
+    </section>
 
-    <script>
-        const statusEl = document.getElementById("status");
-        function log(msg) {
-            statusEl.textContent += "\n" + msg;
-        }
+    <section class="card">
+        <h2>Activity</h2>
+        <pre id="log"></pre>
+    </section>
 
-        const wsUrl = `ws://${location.host}/ws/transfer`;
-        const ws = new WebSocket(wsUrl);
-        ws.binaryType = "arraybuffer";
-
-        let downloadChunks = [];
-        let downloadingFile = null;
-        let downloadStartTime = 0;
-        let downloadBytes = 0;
-
-        ws.onopen = () => {
-            statusEl.textContent = "Connected to NearWire daemon.";
-        };
-
-        ws.onmessage = (event) => {
-            if (typeof event.data === "string") {
-                const msg = JSON.parse(event.data);
-                if (msg.status === "upload_ready") {
-                    log(`Uploading ${msg.filename}...`);
-                } else if (msg.status === "upload_complete") {
-                    log(`Upload complete: ${msg.filename}`);
-                } else if (msg.status === "download_start") {
-                    downloadingFile = msg.filename;
-                    downloadChunks = [];
-                    downloadBytes = 0;
-                    downloadStartTime = performance.now();
-                    log(`Downloading ${msg.filename} (${msg.size} bytes)...`);
-                } else if (msg.status === "download_end") {
-                    const elapsedSec = (performance.now() - downloadStartTime) / 1000;
-                    const mbps = (downloadBytes / (1024 * 1024)) / (elapsedSec || 0.001);
-                    const blob = new Blob(downloadChunks);
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = downloadingFile || "download.bin";
-                    document.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                    URL.revokeObjectURL(url);
-                    log(`Download complete: ${downloadingFile} (${mbps.toFixed(2)} MB/s)`);
-                    downloadingFile = null;
-                    downloadChunks = [];
-                } else if (msg.status === "error") {
-                    log(`Error: ${msg.message}`);
-                }
-            } else {
-                if (downloadingFile !== null) {
-                    downloadChunks.push(event.data);
-                    downloadBytes += event.data.byteLength;
-                }
-            }
-        };
-
-        ws.onclose = () => {
-            log("WebSocket closed.");
-        };
-
-        const CHUNK_SIZE = 65536;
-        const HIGH_WATER = 8 * 1024 * 1024;
-
-        document.getElementById("uploadBtn").onclick = async () => {
-            const fileInput = document.getElementById("fileInput");
-            if (!fileInput.files.length) return;
-            const file = fileInput.files[0];
-            const startTime = performance.now();
-
-            ws.send(JSON.stringify({ action: "upload_start", filename: file.name, size: file.size }));
-
-            let offset = 0;
-            while (offset < file.size) {
-                while (ws.bufferedAmount > HIGH_WATER) {
-                    await new Promise(r => setTimeout(r, 10));
-                }
-                const slice = file.slice(offset, offset + CHUNK_SIZE);
-                const buf = await slice.arrayBuffer();
-                ws.send(buf);
-                offset += buf.byteLength;
-            }
-
-            ws.send(JSON.stringify({ action: "upload_end", filename: file.name }));
-            const elapsedSec = (performance.now() - startTime) / 1000;
-            const mbps = (file.size / (1024 * 1024)) / (elapsedSec || 0.001);
-            log(`Sent ${file.size} bytes in ${elapsedSec.toFixed(2)}s (${mbps.toFixed(2)} MB/s)`);
-        };
-
-        document.getElementById("downloadBtn").onclick = () => {
-            const fname = document.getElementById("downloadFilename").value.trim();
-            if (!fname) return;
-            ws.send(JSON.stringify({ action: "download_request", filename: fname }));
-        };
-    </script>
+    <script type="module" src="/js/app.js"></script>
 </body>
 </html>

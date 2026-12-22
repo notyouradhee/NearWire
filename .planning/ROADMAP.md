@@ -2,7 +2,7 @@
 
 - [x] **Phase 1: Working core, unencrypted** (completed 2026-10-26)
 - [x] **Phase 2: Crypto and pairing** (completed 2026-12-23)
-- [ ] **Phase 3: Streaming hardening**
+- [x] **Phase 3: Streaming hardening** (completed 2026-12-23)
 - [ ] **Phase 4: Extras**
 
 ## Phase 1: Working core, unencrypted
@@ -22,8 +22,9 @@
 ## Phase 3: Streaming hardening
 
 **Goal:** 2 GB transfer under 100 MB daemon RSS; hash verified.
-**Requirements:** [REQ-streaming-hardening]
-**Status:** Pending
+**Requirements:** REQ-streaming-hardening
+**Status:** Complete (2026-12-23)
+**Plans:** 3/3 plans complete
 
 ## Phase 4: Extras
 

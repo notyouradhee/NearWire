@@ -19,6 +19,7 @@
 - description: Streaming hardening and backpressure
 - acceptance: 2 GB transfer under 100 MB daemon RSS; hash verified
 - scope: Phase 3
+- status: Complete (2026-12-23)
 
 ## REQ-extras
 - source: nearwire_spec.md

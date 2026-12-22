@@ -27,11 +27,13 @@ const uploadProgressBar = document.getElementById("uploadProgressBar");
 const fileSelect = document.getElementById("fileSelect");
 const refreshBtn = document.getElementById("refreshBtn");
 const downloadBtn = document.getElementById("downloadBtn");
+const mobileWarnBanner = document.getElementById("mobileWarnBanner");
 const logEl = document.getElementById("log");
 
 let ws = null;
 let channel = null;
 let nextFileId = 1;
+let mobileReceiveWarnBytes = 500 * 1024 * 1024;
 const receiveTracker = new ReceiveTracker();
 const waiters = [];
 
@@ -150,15 +152,28 @@ function handleEncryptedControl(msg) {
         }
     } else if (msg.type === "FILE_MANIFEST") {
         receiveTracker.startManifest(msg);
+        const oversized = msg.files.find((f) => (f.size_bytes || 0) > mobileReceiveWarnBytes);
+        if (oversized) {
+            const sizeMb = ((oversized.size_bytes || 0) / (1024 * 1024)).toFixed(0);
+            const warnText = `Large download (${sizeMb} MB): mobile browsers buffer received files in memory; mobile Safari may fail on multi-GB downloads.`;
+            mobileWarnBanner.textContent = warnText;
+            mobileWarnBanner.classList.remove("hidden");
+            log(`WARNING: ${warnText}`);
+        } else {
+            mobileWarnBanner.classList.add("hidden");
+        }
         log(`Receiving ${msg.files.map((f) => `${f.name} (${f.size_bytes} B)`).join(", ")}...`);
     } else if (msg.type === "TRANSFER_DONE") {
-        // Ignore host ack for our own uploads; only finalize active incoming downloads
+        let result;
         try {
-            const result = receiveTracker.complete(msg.file_id);
+            result = receiveTracker.complete(msg.file_id, msg.sha256 || "");
+        } catch (err) {
+            failClosed(err.message);
+            return;
+        }
+        if (result) {
             triggerBlobDownload(result.name, result.blob);
-            log(`Downloaded ${result.name} (${result.bytes} B in ${result.elapsedSec.toFixed(2)}s, ${result.mbps.toFixed(2)} MB/s)`);
-        } catch {
-            // Host ack for client-initiated upload
+            log(`Downloaded ${result.name} (${result.bytes} B in ${result.elapsedSec.toFixed(2)}s, ${result.mbps.toFixed(2)} MB/s, sha256: ${result.sha256.slice(0, 12)}...)`);
         }
     } else if (msg.type === "ERROR") {
         log(`Server error (${msg.code}): ${msg.message}`);
@@ -254,6 +269,9 @@ async function startPairing() {
                 failClosed("Host public key mismatch with QR code (possible MitM attack).");
                 return;
             }
+            if (typeof msg.mobile_receive_warn_bytes === "number" && msg.mobile_receive_warn_bytes > 0) {
+                mobileReceiveWarnBytes = msg.mobile_receive_warn_bytes;
+            }
             try {
                 const shared = x25519SharedSecret(clientPriv, serverHostPub);
                 const th = computeTranscriptHash(serverHostPub, clientPub, sid);
@@ -309,7 +327,7 @@ uploadBtn.onclick = async () => {
                 uploadProgressBar.style.width = `${pct.toFixed(1)}%`;
             },
         });
-        log(`Uploaded ${file.name} (${stats.bytes} B in ${stats.elapsedSec.toFixed(2)}s, ${stats.mbps.toFixed(2)} MB/s)`);
+        log(`Uploaded ${file.name} -> ${stats.savedName} (${stats.bytes} B in ${stats.elapsedSec.toFixed(2)}s, ${stats.mbps.toFixed(2)} MB/s, sha256: ${stats.sha256.slice(0, 12)}...)`);
         requestFileList();
     } catch (err) {
         log(`Upload error: ${err.message}`);

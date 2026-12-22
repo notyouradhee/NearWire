@@ -103,6 +103,16 @@ h2 {
     display: none !important;
 }
 
+.warn-banner {
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border: 1px solid var(--warn-text);
+    border-radius: 8px;
+    padding: 0.6rem 0.8rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.85rem;
+}
+
 .sas-box {
     text-align: center;
     padding: 1rem;

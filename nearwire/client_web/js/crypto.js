@@ -132,6 +132,23 @@ export function computeTranscriptHash(hostPub, clientPub, sessionId) {
     return sha256(concatBytes(hostPub, clientPub, textEncoder.encode(sessionId)));
 }
 
+export function createSha256Hasher() {
+    const h = sha256.create();
+    return {
+        update(bytes) {
+            h.update(bytes);
+        },
+        hex() {
+            const digest = h.digest();
+            let out = "";
+            for (let i = 0; i < digest.length; i++) {
+                out += digest[i].toString(16).padStart(2, "0");
+            }
+            return out;
+        },
+    };
+}
+
 export function deriveSessionKeys(sharedSecret, pairingSecret, transcriptHash) {
     const okm = hkdf(sha256, sharedSecret, pairingSecret, transcriptHash, 96);
     return {

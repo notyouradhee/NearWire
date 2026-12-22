@@ -5,6 +5,7 @@ import {
     computeHandshakeProof,
     computeSas,
     computeTranscriptHash,
+    createSha256Hasher,
     deriveSessionKeys,
     verifyHandshakeProof,
     x25519PublicFromPrivate,
@@ -52,6 +53,12 @@ const proofValid = verifyHandshakeProof(pairingSecret, clientPub, proof);
 const transcriptHash = computeTranscriptHash(hostPub, clientPub, sessionId);
 const keys = deriveSessionKeys(sharedSecret, pairingSecret, transcriptHash);
 const sas = computeSas(keys.sasKey, transcriptHash);
+
+// Streaming single-pass SHA-256 verification across two chunks
+const streamHasher = createSha256Hasher();
+streamHasher.update(hexToBytes(input.c2h_chunk0));
+streamHasher.update(hexToBytes(input.c2h_chunk1));
+const streamingSha256 = streamHasher.hex();
 
 // JS encrypts c2h sequence (control + data0 + data1_final)
 const clientSendCh = SessionChannel.forClient(sessionId, keys);
@@ -134,6 +141,7 @@ console.log(
         k_h2c: bytesToHex(keys.kH2C),
         sas_key: bytesToHex(keys.sasKey),
         sas,
+        streaming_sha256: streamingSha256,
         js_c2h_frames: jsC2hFrames,
         js_h2c_frames: jsH2cFrames,
         py_h2c_decrypted: pyH2cDecrypted,

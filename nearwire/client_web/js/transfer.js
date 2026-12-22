@@ -1,4 +1,6 @@
-// Encrypted chunked file upload & download helpers with WebSocket backpressure.
+// Encrypted chunked file upload & download helpers with backpressure and single-pass SHA-256.
+
+import { createSha256Hasher } from "./crypto.js";
 
 export const DEFAULT_CHUNK_SIZE = 65536;
 export const HIGH_WATER_BYTES = 8 * 1024 * 1024;
@@ -8,13 +10,14 @@ function sleep(ms) {
 }
 
 /**
- * Send a File in encrypted 64 KiB binary frames with bufferedAmount backpressure.
- * Caller resolves the returned promise's transfer stats once TRANSFER_DONE arrives.
+ * Send a File in encrypted 64 KiB binary frames with bufferedAmount backpressure
+ * and single-pass streaming SHA-256 verification on TRANSFER_DONE.
  */
 export async function sendFileEncrypted(ws, channel, file, fileId, { onProgress, waitForEvent } = {}) {
     const chunkSize = DEFAULT_CHUNK_SIZE;
     const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
     const startTime = performance.now();
+    const hasher = createSha256Hasher();
 
     const manifestFrame = channel.encryptControl({
         type: "FILE_MANIFEST",
@@ -49,6 +52,7 @@ export async function sendFileEncrypted(ws, channel, file, fileId, { onProgress,
             }
             const end = Math.min(offset + chunkSize, file.size);
             const buf = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+            hasher.update(buf);
             const isFinal = idx === totalChunks - 1;
             ws.send(channel.encryptData(fileId, idx, buf, isFinal));
             offset = end;
@@ -56,8 +60,12 @@ export async function sendFileEncrypted(ws, channel, file, fileId, { onProgress,
         }
     }
 
+    const sha256Hex = hasher.hex();
+    ws.send(channel.encryptControl({ type: "TRANSFER_DONE", file_id: fileId, sha256: sha256Hex }));
+
+    let done = null;
     if (waitForEvent) {
-        const done = await waitForEvent("TRANSFER_DONE", fileId);
+        done = await waitForEvent("TRANSFER_DONE", fileId);
         if (done.type === "ERROR") {
             throw new Error(done.message || done.code || "Upload failed");
         }
@@ -65,12 +73,18 @@ export async function sendFileEncrypted(ws, channel, file, fileId, { onProgress,
 
     const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.001);
     const mbps = (file.size / (1024 * 1024)) / elapsedSec;
-    return { bytes: file.size, elapsedSec, mbps };
+    return {
+        bytes: file.size,
+        elapsedSec,
+        mbps,
+        savedName: (done && done.saved_name) || file.name,
+        sha256: sha256Hex,
+    };
 }
 
 /**
- * Tracks incoming encrypted FILE_MANIFEST + FRAME_DATA chunks and fails closed
- * on missing chunks, unexpected ordering, or missing FLAG_FINAL before Blob assembly.
+ * Tracks incoming encrypted FILE_MANIFEST + FRAME_DATA chunks, computes single-pass
+ * SHA-256, and fails closed on missing chunks, wrong order, missing FLAG_FINAL, or checksum mismatch.
  */
 export class ReceiveTracker {
     constructor() {
@@ -95,6 +109,7 @@ export class ReceiveTracker {
                 expectedChunk: 0n,
                 receivedBytes: 0,
                 chunks: [],
+                hasher: createSha256Hasher(),
                 finalReceived: false,
                 startTime: performance.now(),
             });
@@ -111,6 +126,7 @@ export class ReceiveTracker {
             throw new Error(`Chunk order mismatch: expected ${entry.expectedChunk}, got ${header.chunkIndex}`);
         }
         entry.chunks.push(payload);
+        entry.hasher.update(payload);
         entry.receivedBytes += payload.byteLength;
         entry.expectedChunk += 1n;
 
@@ -127,14 +143,18 @@ export class ReceiveTracker {
         return { receivedBytes: entry.receivedBytes, sizeBytes: entry.sizeBytes };
     }
 
-    complete(fileId) {
+    complete(fileId, reportedSha256 = "") {
         const entry = this._active.get(fileId);
         if (!entry) {
-            throw new Error(`TRANSFER_DONE for unknown file_id=${fileId}`);
+            return null;
         }
         this._active.delete(fileId);
         if (!entry.finalReceived || Number(entry.expectedChunk) !== entry.totalChunks) {
             throw new Error("Truncated transfer: incomplete chunks on TRANSFER_DONE");
+        }
+        const actualSha256 = entry.hasher.hex();
+        if (!reportedSha256 || reportedSha256.toLowerCase() !== actualSha256) {
+            throw new Error("HASH_MISMATCH: downloaded file checksum mismatch");
         }
         const elapsedSec = Math.max((performance.now() - entry.startTime) / 1000, 0.001);
         const mbps = (entry.receivedBytes / (1024 * 1024)) / elapsedSec;
@@ -145,6 +165,7 @@ export class ReceiveTracker {
             bytes: entry.receivedBytes,
             elapsedSec,
             mbps,
+            sha256: actualSha256,
         };
     }
 

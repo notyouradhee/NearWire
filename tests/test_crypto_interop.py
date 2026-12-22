@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -106,6 +107,7 @@ def test_python_js_crypto_interop_and_attacks():
     assert result["k_h2c"] == keys.k_h2c.hex()
     assert result["sas_key"] == keys.sas_key.hex()
     assert result["sas"] == sas
+    assert result["streaming_sha256"] == hashlib.sha256(c2h_chunk0 + c2h_chunk1).hexdigest()
 
     # Byte-identical encrypted frames in both directions
     assert result["js_c2h_frames"] == py_c2h_frames

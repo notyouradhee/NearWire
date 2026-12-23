@@ -24,5 +24,6 @@
 ## REQ-extras
 - source: nearwire_spec.md
 - description: Extras
-- acceptance: README contains results table and conclusion; mDNS and --tls added
+- acceptance: README contains results table and conclusion; --tls, encrypted clipboard sync, and THREAT_MODEL.md added
 - scope: Phase 4
+- status: Complete (2026-12-23)

@@ -3,7 +3,7 @@
 - [x] **Phase 1: Working core, unencrypted** (completed 2026-10-26)
 - [x] **Phase 2: Crypto and pairing** (completed 2026-12-23)
 - [x] **Phase 3: Streaming hardening** (completed 2026-12-23)
-- [ ] **Phase 4: Extras**
+- [x] **Phase 4: Extras** (completed 2026-12-23)
 
 ## Phase 1: Working core, unencrypted
 
@@ -29,5 +29,6 @@
 ## Phase 4: Extras
 
 **Goal:** README contains a results table and a written conclusion.
-**Requirements:** [REQ-extras]
-**Status:** Pending
+**Requirements:** REQ-extras
+**Status:** Complete (2026-12-23)
+**Plans:** 3/3 plans complete

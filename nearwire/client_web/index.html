@@ -32,6 +32,7 @@
             <div id="uploadProgress" class="progress-wrap hidden">
                 <div id="uploadProgressBar" class="progress-bar"></div>
             </div>
+            <div id="uploadStats" class="stats hidden"></div>
         </div>
 
         <div class="card">
@@ -44,6 +45,19 @@
                 <button id="refreshBtn" class="secondary">Refresh</button>
                 <button id="downloadBtn" disabled>Download</button>
             </div>
+            <div id="downloadProgress" class="progress-wrap hidden">
+                <div id="downloadProgressBar" class="progress-bar"></div>
+            </div>
+            <div id="downloadStats" class="stats hidden"></div>
+        </div>
+
+        <div class="card">
+            <h2>Encrypted Clipboard / Notes</h2>
+            <div class="row">
+                <textarea id="noteInput" rows="2" placeholder="Paste a URL or note to send encrypted..."></textarea>
+                <button id="sendNoteBtn">Send Note</button>
+            </div>
+            <div id="notesList" class="notes-list"></div>
         </div>
     </section>
 

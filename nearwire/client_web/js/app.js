@@ -24,9 +24,16 @@ const fileInput = document.getElementById("fileInput");
 const uploadBtn = document.getElementById("uploadBtn");
 const uploadProgress = document.getElementById("uploadProgress");
 const uploadProgressBar = document.getElementById("uploadProgressBar");
+const uploadStats = document.getElementById("uploadStats");
 const fileSelect = document.getElementById("fileSelect");
 const refreshBtn = document.getElementById("refreshBtn");
 const downloadBtn = document.getElementById("downloadBtn");
+const downloadProgress = document.getElementById("downloadProgress");
+const downloadProgressBar = document.getElementById("downloadProgressBar");
+const downloadStats = document.getElementById("downloadStats");
+const noteInput = document.getElementById("noteInput");
+const sendNoteBtn = document.getElementById("sendNoteBtn");
+const notesList = document.getElementById("notesList");
 const mobileWarnBanner = document.getElementById("mobileWarnBanner");
 const logEl = document.getElementById("log");
 
@@ -125,6 +132,63 @@ function triggerBlobDownload(name, blob) {
     URL.revokeObjectURL(url);
 }
 
+function formatProgressStats(doneBytes, totalBytes, mbps, etaSec) {
+    const doneMb = (doneBytes / (1024 * 1024)).toFixed(1);
+    const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+    const eta = etaSec >= 0.05 ? `${etaSec.toFixed(1)}s` : "done";
+    return `${doneMb} / ${totalMb} MB • ${mbps.toFixed(1)} MB/s • ETA ${eta}`;
+}
+
+async function copyTextWithFallback(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch {
+            // Fall through to legacy textarea fallback
+        }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+        ok = document.execCommand("copy");
+    } catch {
+        ok = false;
+    }
+    ta.remove();
+    return ok;
+}
+
+function appendNote(text, label = "From desktop") {
+    const item = document.createElement("div");
+    item.className = "note-item";
+
+    const textEl = document.createElement("div");
+    textEl.className = "note-text";
+    textEl.textContent = text;
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "secondary";
+    copyBtn.textContent = "Copy";
+    copyBtn.onclick = async () => {
+        const ok = await copyTextWithFallback(text);
+        copyBtn.textContent = ok ? "Copied" : "Failed";
+        setTimeout(() => {
+            copyBtn.textContent = "Copy";
+        }, 1200);
+    };
+
+    item.appendChild(textEl);
+    item.appendChild(copyBtn);
+    notesList.prepend(item);
+    log(`${label}: encrypted note (${text.length} chars).`);
+}
+
 function requestFileList() {
     if (!ws || !channel) return;
     ws.send(channel.encryptControl({ type: "LIST_FILES" }));
@@ -162,6 +226,10 @@ function handleEncryptedControl(msg) {
         } else {
             mobileWarnBanner.classList.add("hidden");
         }
+        downloadProgress.classList.remove("hidden");
+        downloadProgressBar.style.width = "0%";
+        downloadStats.classList.remove("hidden");
+        downloadStats.textContent = "Starting download...";
         log(`Receiving ${msg.files.map((f) => `${f.name} (${f.size_bytes} B)`).join(", ")}...`);
     } else if (msg.type === "TRANSFER_DONE") {
         let result;
@@ -172,9 +240,17 @@ function handleEncryptedControl(msg) {
             return;
         }
         if (result) {
+            downloadProgressBar.style.width = "100%";
+            downloadStats.textContent = formatProgressStats(result.bytes, result.bytes, result.mbps, 0);
             triggerBlobDownload(result.name, result.blob);
             log(`Downloaded ${result.name} (${result.bytes} B in ${result.elapsedSec.toFixed(2)}s, ${result.mbps.toFixed(2)} MB/s, sha256: ${result.sha256.slice(0, 12)}...)`);
         }
+    } else if (msg.type === "TEXT_MESSAGE") {
+        if (typeof msg.text === "string") {
+            appendNote(msg.text, "Received note");
+        }
+    } else if (msg.type === "TEXT_ACK") {
+        log(`Note delivered encrypted (${msg.length} chars).`);
     } else if (msg.type === "ERROR") {
         log(`Server error (${msg.code}): ${msg.message}`);
     }
@@ -231,7 +307,10 @@ async function startPairing() {
                 if (header.frameType === FRAME_CONTROL) {
                     handleEncryptedControl(payload);
                 } else if (header.frameType === FRAME_DATA) {
-                    receiveTracker.handleChunk(header, payload);
+                    const p = receiveTracker.handleChunk(header, payload);
+                    const pct = p.sizeBytes > 0 ? Math.min(100, (p.receivedBytes / p.sizeBytes) * 100) : 100;
+                    downloadProgressBar.style.width = `${pct.toFixed(1)}%`;
+                    downloadStats.textContent = formatProgressStats(p.receivedBytes, p.sizeBytes, p.mbps, p.etaSec);
                 }
             } catch (err) {
                 failClosed(`Encrypted frame rejected: ${err.message}`);
@@ -317,16 +396,20 @@ uploadBtn.onclick = async () => {
     uploadBtn.disabled = true;
     uploadProgress.classList.remove("hidden");
     uploadProgressBar.style.width = "0%";
+    uploadStats.classList.remove("hidden");
+    uploadStats.textContent = "Starting upload...";
     const fileId = nextFileId++;
     try {
         log(`Uploading ${file.name} (${file.size} B) encrypted...`);
         const stats = await sendFileEncrypted(ws, channel, file, fileId, {
             waitForEvent,
-            onProgress: (sent, total) => {
+            onProgress: ({ sent, total, mbps, etaSec }) => {
                 const pct = total > 0 ? Math.min(100, (sent / total) * 100) : 100;
                 uploadProgressBar.style.width = `${pct.toFixed(1)}%`;
+                uploadStats.textContent = formatProgressStats(sent, total, mbps, etaSec);
             },
         });
+        uploadStats.textContent = formatProgressStats(stats.bytes, stats.bytes, stats.mbps, 0);
         log(`Uploaded ${file.name} -> ${stats.savedName} (${stats.bytes} B in ${stats.elapsedSec.toFixed(2)}s, ${stats.mbps.toFixed(2)} MB/s, sha256: ${stats.sha256.slice(0, 12)}...)`);
         requestFileList();
     } catch (err) {
@@ -344,6 +427,13 @@ downloadBtn.onclick = () => {
     const fileId = nextFileId++;
     ws.send(channel.encryptControl({ type: "DOWNLOAD_REQUEST", filename: name, file_id: fileId }));
     log(`Requested encrypted download: ${name}`);
+};
+
+sendNoteBtn.onclick = () => {
+    const text = noteInput.value;
+    if (!text || !ws || !channel) return;
+    ws.send(channel.encryptControl({ type: "TEXT_MESSAGE", text }));
+    noteInput.value = "";
 };
 
 startPairing();

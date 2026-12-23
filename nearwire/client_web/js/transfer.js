@@ -43,7 +43,7 @@ export async function sendFileEncrypted(ws, channel, file, fileId, { onProgress,
 
     if (file.size === 0) {
         ws.send(channel.encryptData(fileId, 0, new Uint8Array(0), true));
-        if (onProgress) onProgress(0, 0);
+        if (onProgress) onProgress({ sent: 0, total: 0, mbps: 0, etaSec: 0 });
     } else {
         let offset = 0;
         for (let idx = 0; idx < totalChunks; idx++) {
@@ -56,7 +56,13 @@ export async function sendFileEncrypted(ws, channel, file, fileId, { onProgress,
             const isFinal = idx === totalChunks - 1;
             ws.send(channel.encryptData(fileId, idx, buf, isFinal));
             offset = end;
-            if (onProgress) onProgress(offset, file.size);
+            if (onProgress) {
+                const elapsedSec = Math.max((performance.now() - startTime) / 1000, 0.001);
+                const mbps = (offset / (1024 * 1024)) / elapsedSec;
+                const remainingBytes = Math.max(file.size - offset, 0);
+                const etaSec = mbps > 0 ? (remainingBytes / (1024 * 1024)) / mbps : 0;
+                onProgress({ sent: offset, total: file.size, mbps, etaSec });
+            }
         }
     }
 
@@ -140,7 +146,16 @@ export class ReceiveTracker {
             this._active.delete(header.fileId);
             throw new Error("Truncated file: missing final flag");
         }
-        return { receivedBytes: entry.receivedBytes, sizeBytes: entry.sizeBytes };
+        const elapsedSec = Math.max((performance.now() - entry.startTime) / 1000, 0.001);
+        const mbps = (entry.receivedBytes / (1024 * 1024)) / elapsedSec;
+        const remainingBytes = Math.max(entry.sizeBytes - entry.receivedBytes, 0);
+        const etaSec = mbps > 0 ? (remainingBytes / (1024 * 1024)) / mbps : 0;
+        return {
+            receivedBytes: entry.receivedBytes,
+            sizeBytes: entry.sizeBytes,
+            mbps,
+            etaSec,
+        };
     }
 
     complete(fileId, reportedSha256 = "") {

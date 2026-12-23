@@ -13,6 +13,7 @@ class TransferLimits:
     max_file_size_bytes: int = 10 * 1024 * 1024 * 1024  # 10 GiB
     max_total_session_bytes: int = 20 * 1024 * 1024 * 1024  # 20 GiB
     mobile_receive_warn_bytes: int = 500 * 1024 * 1024  # 500 MiB
+    max_text_bytes: int = 64 * 1024  # 64 KiB
 
 
 class HandshakeRateLimiter:

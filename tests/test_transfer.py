@@ -509,3 +509,43 @@ def test_truncated_upload_without_final_flag_fails_closed_and_cleans_partial(tmp
 
     assert application.state.session_manager.get_session(sid).status == "FAILED"
     assert list(tmp_path.iterdir()) == []
+
+
+def test_encrypted_text_sync_bidirectional(tmp_path):
+    limits = TransferLimits(max_text_bytes=128)
+    application = create_app(upload_dir=str(tmp_path), limits=limits)
+    loopback = TestClient(application, client=("127.0.0.1", 50000))
+    lan_client = TestClient(application, client=("192.168.1.50", 50000))
+
+    created = loopback.post("/api/v1/sessions").json()
+    sid, secret, host_pub = _parse_pairing_fragment(created["pairing_url"])
+
+    with loopback.websocket_connect(f"/ws/{sid}") as ws:
+        channel, _ = _pair_and_confirm(loopback, ws, sid, secret, host_pub, approve=True)
+
+        # Phone -> Desktop encrypted text message
+        ws.send_bytes(channel.encrypt_control({"type": "TEXT_MESSAGE", "text": "https://example.com"}))
+        hdr, ack = channel.decrypt(ws.receive_bytes())
+        assert hdr.frame_type == FRAME_CONTROL
+        assert ack == {"type": "TEXT_ACK", "length": len("https://example.com")}
+
+        # Loopback inbox returns it; LAN client gets 403
+        assert lan_client.get(f"/api/v1/sessions/{sid}/messages").status_code == 403
+        inbox = loopback.get(f"/api/v1/sessions/{sid}/messages")
+        assert inbox.status_code == 200
+        msgs = inbox.json()["messages"]
+        assert len(msgs) == 1 and msgs[0]["text"] == "https://example.com"
+
+        # Oversized text rejected with LIMIT_EXCEEDED
+        ws.send_bytes(channel.encrypt_control({"type": "TEXT_MESSAGE", "text": "x" * 200}))
+        _, err = channel.decrypt(ws.receive_bytes())
+        assert err["code"] == "LIMIT_EXCEEDED"
+
+        # Desktop -> Phone encrypted text push via loopback API
+        assert lan_client.post(f"/api/v1/sessions/{sid}/text", json={"text": "hi"}).status_code == 403
+        assert loopback.post(f"/api/v1/sessions/{sid}/text", json={"text": "x" * 200}).status_code == 413
+        queued = loopback.post(f"/api/v1/sessions/{sid}/text", json={"text": "copied from desktop"})
+        assert queued.status_code == 200
+        hdr, pushed = channel.decrypt(ws.receive_bytes())
+        assert hdr.frame_type == FRAME_CONTROL
+        assert pushed == {"type": "TEXT_MESSAGE", "text": "copied from desktop"}

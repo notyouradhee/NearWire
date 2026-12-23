@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from nearwire import __version__
 from nearwire.core.state import SessionManager, StateTransitionError
+from nearwire.server.security import TransferLimits
 
 router = APIRouter(prefix="/api/v1")
 
@@ -71,3 +72,37 @@ async def reject_session(session_id: str, request: Request):
     except StateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"session_id": session_id, "status": session.status}
+
+
+@router.get("/sessions/{session_id}/messages")
+async def get_session_messages(session_id: str, request: Request):
+    _require_loopback(request)
+    manager = _get_manager(request)
+    try:
+        messages = manager.get_text_inbox(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
+    return {"session_id": session_id, "messages": messages}
+
+
+@router.post("/sessions/{session_id}/text")
+async def send_session_text(session_id: str, request: Request):
+    _require_loopback(request)
+    manager = _get_manager(request)
+    limits: TransferLimits = getattr(request.app.state, "limits", TransferLimits())
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    if not isinstance(body, dict) or not isinstance(body.get("text"), str):
+        raise HTTPException(status_code=400, detail="Field 'text' must be a string")
+    text = body["text"]
+    if len(text.encode("utf-8")) > limits.max_text_bytes:
+        raise HTTPException(status_code=413, detail="Text message exceeds maximum size")
+    try:
+        manager.enqueue_outbound_text(session_id, text)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
+    except StateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"status": "queued", "length": len(text)}

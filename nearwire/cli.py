@@ -148,7 +148,10 @@ def main(argv=None) -> int:
         )
         t.start()
 
-    manager = SessionManager(on_sas_ready=_on_sas_ready)
+    def _on_text_received(_session_id: str, text: str) -> None:
+        print(f"\n[NearWire Note] {text}\n")
+
+    manager = SessionManager(on_sas_ready=_on_sas_ready, on_text_received=_on_text_received)
     session, _ = manager.create_session()
     scheme = "https" if args.tls else "http"
     base_url = f"{scheme}://{host}:{args.port}"

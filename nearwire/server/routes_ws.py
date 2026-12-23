@@ -183,11 +183,31 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
     active_uploads: dict[int, StreamingFileWriter] = {}
     session_declared_bytes = 0
     upload_dir = _get_upload_dir(websocket)
+    outbound_queue = manager.bind_outbound_queue(session_id)
+    recv_task: asyncio.Task | None = None
+    outbox_task: asyncio.Task | None = None
     try:
+        recv_task = asyncio.create_task(websocket.receive())
+        outbox_task = asyncio.create_task(outbound_queue.get())
         while True:
-            message = await websocket.receive()
+            done, _ = await asyncio.wait(
+                {recv_task, outbox_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if outbox_task in done:
+                out_msg = outbox_task.result()
+                outbox_task = asyncio.create_task(outbound_queue.get())
+                await websocket.send_bytes(channel.encrypt_control(out_msg))
+
+            if recv_task not in done:
+                continue
+
+            message = recv_task.result()
             if message.get("type") == "websocket.disconnect":
+                recv_task = None
                 break
+            recv_task = asyncio.create_task(websocket.receive())
             if message.get("text") is not None:
                 # Plaintext frames are strictly forbidden after AUTHENTICATED
                 await _close_fail_closed(websocket, manager, session_id)
@@ -379,6 +399,21 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
                     if session.status == "TRANSFERRING" and not active_uploads:
                         manager.transition(session_id, "AUTHENTICATED")
 
+                elif msg_type == "TEXT_MESSAGE":
+                    text = payload.get("text")
+                    if not isinstance(text, str):
+                        await _send_encrypted_error(websocket, channel, "BAD_REQUEST", "Text must be a string")
+                        continue
+                    if len(text.encode("utf-8")) > limits.max_text_bytes:
+                        await _send_encrypted_error(
+                            websocket, channel, "LIMIT_EXCEEDED", "Text message exceeds maximum size"
+                        )
+                        continue
+                    manager.record_incoming_text(session_id, text)
+                    await websocket.send_bytes(
+                        channel.encrypt_control({"type": "TEXT_ACK", "length": len(text)})
+                    )
+
                 else:
                     await _send_encrypted_error(websocket, channel, "UNKNOWN_MESSAGE", f"Unsupported type: {msg_type}")
 
@@ -399,4 +434,13 @@ async def websocket_session_endpoint(websocket: WebSocket, session_id: str):
     except WebSocketDisconnect:
         pass
     finally:
+        for task in (recv_task, outbox_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, WebSocketDisconnect):
+                    pass
+                except Exception:
+                    pass
         _abort_active_uploads(active_uploads)

@@ -89,6 +89,8 @@ class SessionSecrets:
         "approval_event",
         "event_loop",
         "approved",
+        "text_inbox",
+        "outbound_queue",
     )
 
     def __init__(
@@ -107,6 +109,8 @@ class SessionSecrets:
         self.approval_event: asyncio.Event = asyncio.Event()
         self.event_loop: Optional[asyncio.AbstractEventLoop] = None
         self.approved: Optional[bool] = None
+        self.text_inbox: list[dict[str, str]] = []
+        self.outbound_queue: Optional[asyncio.Queue] = None
 
     def __repr__(self) -> str:
         return (
@@ -137,9 +141,11 @@ class SessionManager:
     def __init__(
         self,
         on_sas_ready: Optional[Callable[[str, str, str], None]] = None,
+        on_text_received: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self._records: dict[str, _SessionRecord] = {}
         self._on_sas_ready = on_sas_ready
+        self._on_text_received = on_text_received
 
     def create_session(self, ttl_seconds: float = 300.0) -> tuple[TransferSession, SessionSecrets]:
         host_priv, host_pub = generate_x25519_keypair()
@@ -293,3 +299,40 @@ class SessionManager:
         s_b64 = b64url_encode(record.secrets.pairing_secret)
         k_b64 = b64url_encode(record.secrets.host_pub)
         return f"{base_url.rstrip('/')}/#sid={session_id}&s={s_b64}&k={k_b64}"
+
+    def record_incoming_text(self, session_id: str, text: str) -> None:
+        record = self._require_record(session_id)
+        inbox = record.secrets.text_inbox
+        inbox.append({"text": text, "received_at": now().isoformat()})
+        if len(inbox) > 50:
+            del inbox[:-50]
+        if self._on_text_received is not None:
+            self._on_text_received(session_id, text)
+
+    def get_text_inbox(self, session_id: str) -> list[dict[str, str]]:
+        record = self._require_record(session_id)
+        return list(record.secrets.text_inbox)
+
+    def bind_outbound_queue(self, session_id: str) -> asyncio.Queue:
+        record = self._require_record(session_id)
+        loop = asyncio.get_running_loop()
+        if record.secrets.outbound_queue is None or record.secrets.event_loop is not loop:
+            record.secrets.event_loop = loop
+            record.secrets.outbound_queue = asyncio.Queue()
+        return record.secrets.outbound_queue
+
+    def enqueue_outbound_text(self, session_id: str, text: str) -> None:
+        record = self._require_record(session_id)
+        if record.session.status not in ("AUTHENTICATED", "TRANSFERRING"):
+            raise StateTransitionError(
+                f"Cannot send text to session {session_id} in state {record.session.status}"
+            )
+        queue = record.secrets.outbound_queue
+        if queue is None:
+            raise StateTransitionError(f"Session {session_id} has no active encrypted channel")
+        message = {"type": "TEXT_MESSAGE", "text": text}
+        loop = record.secrets.event_loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(queue.put_nowait, message)
+        else:
+            queue.put_nowait(message)

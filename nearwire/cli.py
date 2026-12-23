@@ -1,6 +1,7 @@
 import argparse
 from pathlib import Path
 import sys
+import tempfile
 import threading
 
 import segno
@@ -8,6 +9,7 @@ import uvicorn
 
 from nearwire.core.netinfo import get_lan_ip, is_rfc1918
 from nearwire.core.state import SessionManager, StateTransitionError
+from nearwire.core.tls import generate_self_signed_cert
 from nearwire.server.app import create_app
 from nearwire.server.security import TransferLimits
 
@@ -95,6 +97,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=500,
         help="Mobile browser receive warning threshold in MiB (default: 500).",
     )
+    start_parser.add_argument(
+        "--tls",
+        action="store_true",
+        default=False,
+        help="Serve HTTPS/WSS with an ephemeral self-signed certificate.",
+    )
     return parser
 
 
@@ -142,7 +150,8 @@ def main(argv=None) -> int:
 
     manager = SessionManager(on_sas_ready=_on_sas_ready)
     session, _ = manager.create_session()
-    base_url = f"http://{host}:{args.port}"
+    scheme = "https" if args.tls else "http"
+    base_url = f"{scheme}://{host}:{args.port}"
     pairing_url = manager.build_pairing_url(base_url, session.session_id)
     app = create_app(
         session_manager=manager,
@@ -152,9 +161,25 @@ def main(argv=None) -> int:
     )
 
     print(f"Saving received files to: {dest_dir}")
-    # Keep the pairing secret out of plain terminal scrollback logs; encode it only in the QR.
-    print_qr_code(pairing_url, display_label=f"{base_url}/ (pairing secret encoded in QR)")
-    uvicorn.run(app, host=host, port=args.port)
+    if args.tls:
+        with tempfile.TemporaryDirectory(prefix="nearwire_tls_") as tls_dir:
+            bundle = generate_self_signed_cert(host, tls_dir)
+            print("TLS enabled (ephemeral self-signed certificate)")
+            print(f"  SHA-256 fingerprint: {bundle.sha256_fingerprint}")
+            print("  Accept the browser certificate warning after verifying this fingerprint.")
+            # Keep the pairing secret out of plain terminal scrollback logs; encode it only in the QR.
+            print_qr_code(pairing_url, display_label=f"{base_url}/ (pairing secret encoded in QR)")
+            uvicorn.run(
+                app,
+                host=host,
+                port=args.port,
+                ssl_certfile=str(bundle.cert_path),
+                ssl_keyfile=str(bundle.key_path),
+            )
+    else:
+        # Keep the pairing secret out of plain terminal scrollback logs; encode it only in the QR.
+        print_qr_code(pairing_url, display_label=f"{base_url}/ (pairing secret encoded in QR)")
+        uvicorn.run(app, host=host, port=args.port)
     return 0
 
 
